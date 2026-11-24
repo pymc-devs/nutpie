@@ -349,7 +349,7 @@ jobs:
         platform:
           - runner: macos-15-intel
             target: x86_64
-          - runner: macos-14
+          - runner: macos-15
             target: aarch64
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -395,7 +395,7 @@ jobs:
           - target: x86_64
             runner: macos-15-intel
           - target: aarch64
-            runner: macos-14
+            runner: macos-15
         exclude:
           # numba isn't available on macOS x86_64
           - target: x86_64
@@ -431,6 +431,11 @@ jobs:
               ;;
             pymc)
               uv pip install 'nutpie[pymc]' jax --constraint .github/uv-constraints-main.txt
+              if [ "${{ matrix.target }}" = "aarch64" ]; then
+                uv pip install 'nutpie[pymc-mlx]' --find-links dist
+                python -c "import mlx.core"
+                export NUTPIE_REQUIRE_MLX=1
+              fi
               pytest -m "pymc and not flow" --arraydiff
               ;;
             flow)
