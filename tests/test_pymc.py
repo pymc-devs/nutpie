@@ -1,5 +1,11 @@
+import os
+import subprocess
+import sys
+import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from importlib.util import find_spec
+from pathlib import Path
 
 import pytest
 
@@ -10,14 +16,21 @@ import numpy as np
 import pandas as pd
 import pymc as pm
 import pytensor
+import pytensor.tensor as pt
 import pytest
 
 import nutpie
 import nutpie.compile_pymc
 
+MLX_AVAILABLE = find_spec("mlx") is not None
+
+backend_params = [("numba", None), ("jax", "pytensor"), ("jax", "jax")]
+if MLX_AVAILABLE:
+    backend_params.append(("mlx", "pytensor"))
+
 parameterize_backends = pytest.mark.parametrize(
     "backend, gradient_backend",
-    [("numba", None), ("jax", "pytensor"), ("jax", "jax")],
+    backend_params,
 )
 
 
@@ -177,8 +190,6 @@ def test_deprecated_use_grad_based_mass_matrix(backend, gradient_backend):
 @pytest.mark.pymc
 @parameterize_backends
 def test_zero_size(backend, gradient_backend):
-    import pytensor.tensor as pt
-
     with pm.Model() as model:
         a = pm.Normal("a", shape=(0, 0, 10))
         pm.Deterministic("b", pt.exp(a))
@@ -552,6 +563,129 @@ def test_deterministic_sampling_jax():
     return trace.posterior.a.values.ravel()
 
 
+# GPU float32 rounding differs between machines, so reference draws would not
+# reproduce. Check analytic moments.
+@pytest.mark.pymc
+@pytest.mark.skipif(not MLX_AVAILABLE, reason="MLX not installed")
+def test_sampling_mlx():
+    with pm.Model() as model:
+        pm.HalfNormal("a")
+
+    compiled = nutpie.compile_pymc_model(model, backend="mlx")
+    trace = nutpie.sample(
+        compiled, chains=4, seed=123, draws=4000, tune=1000, progress_bar=False
+    )
+    a = trace.posterior.a.values
+
+    assert (a >= 0).all()
+
+    expected_mean = np.sqrt(2.0 / np.pi)
+    expected_std = np.sqrt(1.0 - 2.0 / np.pi)
+    np.testing.assert_allclose(a.mean(), expected_mean, atol=0.05)
+    np.testing.assert_allclose(a.std(), expected_std, atol=0.05)
+
+
+def check_mlx_concurrent_first_calls(rng, n_threads):
+    with pm.Model() as model:
+        mu = pm.Normal("mu", 0, 10, shape=10)
+        sigma = pm.HalfNormal("sigma")
+        pm.Normal("obs", mu, sigma, observed=rng.normal(size=(200, 10)))
+
+    compiled = nutpie.compile_pymc_model(model, backend="mlx")
+    x = np.zeros(compiled.n_dim)
+    barrier = threading.Barrier(n_threads, timeout=60)
+
+    def first_call():
+        logp_fn = compiled._make_logp_func()
+        barrier.wait()
+        return logp_fn(x, **compiled._shared_data)[0]
+
+    with ThreadPoolExecutor(max_workers=n_threads) as executor:
+        futures = [executor.submit(first_call) for _ in range(n_threads)]
+    logps = [future.result() for future in futures]
+
+    assert logps == [logps[0]] * n_threads, logps
+
+
+def mlx_concurrent_first_calls_worker():
+    # A tiny switch interval makes the threads interleave while the first call
+    # traces the compiled function.
+    sys.setswitchinterval(1e-6)
+    rng = np.random.default_rng(0)
+
+    for _ in range(3):
+        check_mlx_concurrent_first_calls(rng=rng, n_threads=8)
+
+
+@pytest.mark.pymc
+@pytest.mark.skipif(not MLX_AVAILABLE, reason="MLX not installed")
+def test_mlx_concurrent_first_calls():
+    # A race here can segfault, so each attempt runs in its own process.
+    for _ in range(3):
+        result = subprocess.run(
+            [sys.executable, str(Path(__file__).resolve())],
+            capture_output=True,
+            text=True,
+            timeout=600,
+            check=False,
+        )
+        assert result.returncode == 0, result.stderr[-3000:]
+
+
+@pytest.mark.pymc
+@pytest.mark.skipif(not MLX_AVAILABLE, reason="MLX not installed")
+def test_mlx_keeps_float64_on_cpu():
+    import mlx.core as mx
+
+    with pm.Model() as model:
+        pm.Normal("a")
+
+    default_device = mx.default_device()
+    mx.set_default_device(mx.cpu)
+    try:
+        compiled = nutpie.compile_pymc_model(model, backend="mlx")
+        point = np.array([1 + 1e-9])
+        _, grad = compiled._make_logp_func()(point, **compiled._shared_data)
+    finally:
+        mx.set_default_device(default_device)
+
+    # float32 would round the point, and so the gradient, to exactly -1.
+    assert grad[0] == -(1 + 1e-9)
+
+
+@pytest.mark.pymc
+def test_flow_adaptation_requires_raw_logp_fn():
+    with pm.Model() as model:
+        pm.Normal("a")
+    compiled = nutpie.compile_pymc_model(
+        model, backend="jax", gradient_backend="pytensor"
+    )
+
+    with pytest.raises(ValueError, match="adaptation='flow'"):
+        nutpie.sample(compiled, adaptation="flow")
+
+
+@pytest.mark.pymc
+@pytest.mark.skipif(
+    not os.environ.get("NUTPIE_REQUIRE_MLX"),
+    reason="only checked where MLX must run on the GPU",
+)
+def test_mlx_default_device_is_gpu():
+    import mlx.core as mx
+
+    assert mx.default_device() == mx.gpu
+
+
+@pytest.mark.pymc
+@pytest.mark.parametrize("backend", ["numba", "mlx"])
+def test_jax_gradient_requires_jax_backend(backend):
+    with pm.Model() as model:
+        pm.Normal("a")
+
+    with pytest.raises(ValueError, match="Gradient backend cannot be jax"):
+        nutpie.compile_pymc_model(model, backend=backend, gradient_backend="jax")
+
+
 @pytest.mark.pymc
 def test_zarr_store(tmp_path):
     coords = {
@@ -608,7 +742,6 @@ def test_zarr_store(tmp_path):
 @pytest.fixture
 def tmp_path():
     import tempfile
-    from pathlib import Path
 
     with tempfile.TemporaryDirectory() as tmpdirname:
         yield Path(tmpdirname)
@@ -741,3 +874,7 @@ def test_init_point_fn_unknown_key(backend, gradient_backend):
 
     with pytest.raises(KeyError, match="sigma_log__"):
         init(1, 0)
+
+
+if __name__ == "__main__":
+    mlx_concurrent_first_calls_worker()
