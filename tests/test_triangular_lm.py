@@ -107,7 +107,9 @@ def _jax_residuals(tmap, y, g):
 
         return jax.vmap(one)(jnp.asarray(y), jnp.asarray(g)) / np.sqrt(n_draw)
 
-    return residuals
+    # Jitted: eager autodiff through `lax.scan` runs DCE'd inner jits with no
+    # inputs or outputs, which macOS jaxlib fails on as a 0-byte OOM.
+    return jax.jit(residuals)
 
 
 CASES = [
