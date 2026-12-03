@@ -9,12 +9,14 @@ from importlib.metadata import version
 from math import prod
 from typing import Any, Literal, cast, get_args, overload
 
+import arro3.compute
+import arro3.core
 import arviz
 import numpy as np
 import pandas as pd
-import pyarrow
 import scipy.sparse as sp
 import xarray as xr
+from arro3.core import DataType
 
 from nutpie import _lib
 from nutpie.sparsity import (
@@ -515,13 +517,21 @@ def _add_arrow_data(data_dict, max_length, batch, chain, n_chains, dims, skip_va
         item_shape = [int(s) for s in item_shape]
         total_shape = [n_chains, max_length, *item_shape]
 
-        col = pyarrow.array(col)
+        # arro3's `to_numpy` refuses arrays with nulls, so drop the null rows
+        # first and remember where they were. For tensor (list) columns this
+        # also matches what flattening does with null entries.
+        is_null = arro3.compute.is_null(col).to_numpy()
+        if col.null_count:
+            col = arro3.compute.filter(col, arro3.compute.is_not_null(col))
+        if (
+            DataType.is_list(col.type)
+            or DataType.is_large_list(col.type)
+            or DataType.is_fixed_size_list(col.type)
+        ):
+            col = arro3.core.list_flatten(col)
 
-        is_null = col.is_null()
-
-        if hasattr(col, "flatten"):
-            col = col.flatten()
-        dtype = col.type.to_pandas_dtype()
+        values = col.to_numpy()
+        dtype = values.dtype
 
         if name not in data_dict:
             if dtype in [np.float64, np.float32]:
@@ -534,15 +544,11 @@ def _add_arrow_data(data_dict, max_length, batch, chain, n_chains, dims, skip_va
 
             dims[name] = item_dims
 
-        values = col.to_numpy(False)
-        if is_null.sum() == 0:
+        if not is_null.any():
             data_dict[name][chain, :num_draws] = values.reshape(
                 (num_draws,) + tuple(item_shape)
             )
         else:
-            is_null = is_null.to_numpy(False)
-            if values.shape[0] == num_draws:
-                values = values[~is_null]
             data_dict[name][chain, :num_draws][~is_null] = values.reshape(
                 ((~is_null).sum(),) + tuple(item_shape)
             )
@@ -781,7 +787,9 @@ def in_notebook():
         return True
     try:
         shell = get_ipython().__class__.__name__  # type: ignore
-        if shell == "ZMQInteractiveShell":  # Jupyter notebook, Spyder or qtconsole
+        # ZMQInteractiveShell: Jupyter notebook, Spyder or qtconsole.
+        # XPythonShell: xeus-python, e.g. in JupyterLite.
+        if shell in ("ZMQInteractiveShell", "XPythonShell"):
             try:
                 from IPython.display import (  # ty:ignore[unresolved-import]
                     HTML,  # noqa: F401
