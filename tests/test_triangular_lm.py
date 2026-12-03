@@ -1,8 +1,17 @@
+import sys
+
 import numpy as np
 import pytest
 import scipy.sparse as sp
 
 jax = pytest.importorskip("jax")
+
+# jaxlib on macOS reports zero-size allocations (`nn_width=0` conditioners)
+# as out of memory.
+_skip_zero_width_on_macos = pytest.mark.skipif(
+    sys.platform == "darwin", reason="jaxlib zero-size allocation bug on macOS"
+)
+
 # `nutpie.normalizing_flow` and equinox come with the `nnflow` extra.
 pytest.importorskip("flowjax")
 
@@ -103,7 +112,7 @@ def _jax_residuals(tmap, y, g):
 
 CASES = [
     {},
-    {"nn_width": 0},
+    pytest.param({"nn_width": 0}, marks=_skip_zero_width_on_macos),
     {"blanket": "random"},
     {"bounds": (-1.0, 1.0)},
     {"tangent_sas": 2},

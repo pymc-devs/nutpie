@@ -1,10 +1,19 @@
 """`nutpie.triangular_flow`, the triangular flow built in Rust, against the
 JAX flow from `make_flow(kind="triangular")`."""
 
+import sys
+
 import numpy as np
 import pytest
 
 jax = pytest.importorskip("jax")
+
+# jaxlib on macOS reports zero-size allocations (`nn_width=0` conditioners)
+# as out of memory.
+_skip_zero_width_on_macos = pytest.mark.skipif(
+    sys.platform == "darwin", reason="jaxlib zero-size allocation bug on macOS"
+)
+
 # `nutpie.normalizing_flow` and equinox come with the `nnflow` extra.
 pytest.importorskip("flowjax")
 
@@ -130,7 +139,10 @@ def _jax_flow(seed=0, **kwargs):
 FLOWS = [
     {},
     {"activation": jax.nn.gelu, "input_squash": 0.7, "log_gamma_bounds": (-1, 1)},
-    {"nn_width": 0, "transformer": "sas", "transformer_layers": 2},
+    pytest.param(
+        {"nn_width": 0, "transformer": "sas", "transformer_layers": 2},
+        marks=_skip_zero_width_on_macos,
+    ),
     {"transformer": "asymmetric_sas", "transformer_layers": 2},
 ]
 
