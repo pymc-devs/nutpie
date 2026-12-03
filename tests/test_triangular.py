@@ -1,7 +1,16 @@
+import sys
+
 import numpy as np
 import pytest
 
 jax = pytest.importorskip("jax")
+
+# jaxlib on macOS reports zero-size allocations (`nn_width=0` conditioners)
+# as out of memory.
+_skip_zero_width_on_macos = pytest.mark.skipif(
+    sys.platform == "darwin", reason="jaxlib zero-size allocation bug on macOS"
+)
+
 # `nutpie.normalizing_flow` and equinox come with the `nnflow` extra.
 pytest.importorskip("flowjax")
 
@@ -143,7 +152,7 @@ def test_location_skip_can_be_disabled():
     ("nn_width", "feature_degree", "transformer_kwargs"),
     [
         (4, None, {}),
-        (0, None, {}),
+        pytest.param(0, None, {}, marks=_skip_zero_width_on_macos),
         # More than one SIMD block of hidden units: exercised the forward
         # kernel's blocked loop on the parentless first variable.
         (32, None, {}),
