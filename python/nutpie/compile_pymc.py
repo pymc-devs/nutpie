@@ -241,7 +241,7 @@ class CompiledPyMCModel(CompiledModel):
         }
 
         def make_adapter(*args, **kwargs):
-            from nutpie.transform_adapter import make_transform_adapter
+            from nutpie.flow_adapter import make_transform_adapter
 
             return make_transform_adapter(**outer_kwargs)(*args, **kwargs)
 
