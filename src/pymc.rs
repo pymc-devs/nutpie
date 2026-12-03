@@ -21,21 +21,11 @@ use crate::{
 
 type UserData = *const std::ffi::c_void;
 
-type RawLogpFunc = unsafe extern "C" fn(
-    usize,
-    *const f64,
-    *mut f64,
-    *mut f64,
-    *const std::ffi::c_void,
-) -> std::os::raw::c_int;
+type RawLogpFunc =
+    unsafe extern "C" fn(u64, *const f64, *mut f64, *mut f64, *const std::ffi::c_void) -> i64;
 
-type RawExpandFunc = unsafe extern "C" fn(
-    usize,
-    usize,
-    *const f64,
-    *mut f64,
-    *const std::ffi::c_void,
-) -> std::os::raw::c_int;
+type RawExpandFunc =
+    unsafe extern "C" fn(u64, u64, *const f64, *mut f64, *const std::ffi::c_void) -> i64;
 
 #[pyclass(from_py_object)]
 #[derive(Clone)]
@@ -161,7 +151,7 @@ pub enum PyMcLogpError {
     #[error("Unknown error: {0}")]
     Anyhow(#[from] anyhow::Error),
     #[error("Logp function returned error code: {0}")]
-    ErrorCode(std::os::raw::c_int),
+    ErrorCode(i64),
 }
 
 impl LogpError for PyMcLogpError {
@@ -176,7 +166,7 @@ impl LogpError for PyMcLogpError {
             }),
             Self::NotContiguousError(_) => false,
             Self::Anyhow(_) => false,
-            Self::ErrorCode(code) => *code > (0 as std::os::raw::c_int),
+            Self::ErrorCode(code) => *code > 0,
         }
     }
 }
@@ -214,8 +204,8 @@ impl CpuLogpFunc for PyMcModelRef {
         let mut out = vec![0f64; self.model.expand.expanded_dim].into_boxed_slice();
         let retcode = unsafe {
             (self.model.expand.func)(
-                self.model.expand.dim,
-                self.model.expand.expanded_dim,
+                self.model.expand.dim as u64,
+                self.model.expand.expanded_dim as u64,
                 array.as_ptr(),
                 out.as_mut_ptr(),
                 self.model.expand.user_data_ptr,
@@ -477,7 +467,7 @@ impl PyMcModel {
         assert!(gradient.len() == self.dim);
         let retcode = unsafe {
             (self.density.func)(
-                self.dim,
+                self.dim as u64,
                 position.as_ptr(),
                 gradient.as_mut_ptr(),
                 logp_ptr,
