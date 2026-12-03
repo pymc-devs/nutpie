@@ -519,7 +519,7 @@ def test_rust_flow_adapter(refit_diag, diag_restart_margin):
     its sampler interface consistent
     with that flow."""
     from nutpie._lib import TriangularFlow
-    from nutpie.transform_adapter import make_transform_adapter
+    from nutpie.flow_adapter import make_transform_adapter
 
     rng = np.random.default_rng(0)
     dim = 5
@@ -565,7 +565,7 @@ def test_rust_flow_adapter_diag_restart(capsys):
     while the flow has only had its linear fit, and the new flow replaces it
     only if it does better."""
     from nutpie._lib import TriangularFlow
-    from nutpie.transform_adapter import make_transform_adapter
+    from nutpie.flow_adapter import make_transform_adapter
 
     rng = np.random.default_rng(1)
     dim = 4
@@ -598,7 +598,7 @@ def test_rust_flow_adapter_diagonal_estimate():
     """With ``lm_preconditioner="diagonal_estimate"``, the LM fit still fits
     a correlated normal; an unknown preconditioner is an error."""
     from nutpie._lib import TriangularFlow
-    from nutpie.transform_adapter import make_transform_adapter
+    from nutpie.flow_adapter import make_transform_adapter
 
     rng = np.random.default_rng(2)
     dim = 5
@@ -629,7 +629,7 @@ def test_rust_flow_adapter_diagonal_estimate():
 
 
 def test_rust_flow_rejects_unsupported_settings():
-    from nutpie.transform_adapter import make_transform_adapter
+    from nutpie.flow_adapter import make_transform_adapter
 
     with pytest.raises(ValueError, match="coupling_type"):
         make_transform_adapter(rust_flow=True, coupling_type="masked")
