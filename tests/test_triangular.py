@@ -245,8 +245,10 @@ def test_native_flow_transform_matches_jax(
     for _ in range(3):
         z = rng.normal(size=dim)
         grad_y = rng.normal(size=dim)
+        # Jitted: eager vjp through `lax.scan` runs DCE'd inner jits with no
+        # inputs or outputs, which macOS jaxlib fails on as a 0-byte OOM.
         (y_ref, log_det_ref), pull = jax.vjp(
-            bijection.transform_and_log_det, jnp.asarray(z)
+            eqx.filter_jit(bijection.transform_and_log_det), jnp.asarray(z)
         )
         (grad_z_ref,) = pull((jnp.asarray(grad_y), jnp.ones(())))
 
@@ -275,7 +277,7 @@ def test_native_flow_transform_diagonal_flow():
 
     z, grad_y = rng.normal(size=3), rng.normal(size=3)
     (y_ref, log_det_ref), pull = jax.vjp(
-        bijection.transform_and_log_det, jnp.asarray(z)
+        eqx.filter_jit(bijection.transform_and_log_det), jnp.asarray(z)
     )
     (grad_z_ref,) = pull((jnp.asarray(grad_y), jnp.ones(())))
     y, log_det = native.transform_and_log_det(z)

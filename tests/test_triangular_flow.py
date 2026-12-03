@@ -205,7 +205,7 @@ def test_from_jax_matches_the_jax_flow(kwargs):
         z = rng.normal(size=DIM)
         grad_y = rng.normal(size=DIM)
         (y_ref, log_det_ref), pull = jax.vjp(
-            bijection.transform_and_log_det, jnp.asarray(z)
+            eqx.filter_jit(bijection.transform_and_log_det), jnp.asarray(z)
         )
         (grad_z_ref,) = pull((jnp.asarray(grad_y), jnp.ones(())))
         ours_y, ours_log_det = native.transform_and_log_det(z)
