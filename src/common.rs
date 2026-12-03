@@ -130,6 +130,19 @@ impl<'a, 'py> FromPyObject<'a, 'py> for PyValue {
         } else {
             ob.into_bound()
         };
+        // pandas strings are an extension array whose type depends on whether
+        // pyarrow is installed; `to_numpy` gives an object array of `str` for
+        // both. Only for strings: tz-aware datetimes would become `Timestamp`s.
+        let string_dtype = ob.py().import("pandas")?.getattr("StringDtype")?;
+        let is_pandas_string = match ob.getattr("dtype") {
+            Ok(dtype) => dtype.is_instance(&string_dtype)?,
+            Err(_) => false,
+        };
+        let ob = if is_pandas_string {
+            ob.call_method0("to_numpy")?
+        } else {
+            ob
+        };
         if let Ok(arr) = ob.extract::<PyReadonlyArray1<f64>>() {
             let vec = arr
                 .as_slice()
@@ -183,20 +196,6 @@ impl<'a, 'py> FromPyObject<'a, 'py> for PyValue {
                 .collect::<Result<_, _>>()?;
             return Ok(PyValue(Value::Strings(vals_as_str)));
         }
-        if ob.get_type().name()? == "ArrowStringArray" {
-            let list: Bound<PyList> = ob.call_method0("tolist")?.extract().map_err(|_| {
-                PyRuntimeError::new_err("Could not convert ArrowStringArray to list")
-            })?;
-            let vec: Vec<String> = list
-                .iter()
-                .map(|item| {
-                    item.extract::<String>()
-                        .map_err(|_| PyRuntimeError::new_err("List item is not a string"))
-                })
-                .collect::<Result<_, _>>()?;
-            return Ok(PyValue(Value::Strings(vec)));
-        }
-
         macro_rules! extract_time {
             ($unit:ident, $type:ident, $value:ident) => {
                 if let Ok(arr) = ob.extract::<PyReadonlyArray1<numpy::datetime::$type<numpy::datetime::units::$unit>>>() {
