@@ -122,7 +122,7 @@ class _SparseTriangularLayout(eqx.Module):
     """
 
     # Per bucket: flat positions within bucket_jacobian_rows[bucket].ravel()
-    # that correspond to real (non-padding) edges.
+    # that correspond to real (non-padding) edges, or None if it has none.
     bucket_value_gather: tuple
     # (n_edges + 1,) child variable of each edge; final entry is the
     # sentinel, which reads the constant zero appended to the solution
@@ -227,7 +227,10 @@ def _build_layout(
     )
 
     return _SparseTriangularLayout(
-        bucket_value_gather=tuple(jnp.asarray(g) for g in bucket_value_gather),
+        # `None` for buckets without edges: no zero-size arrays.
+        bucket_value_gather=tuple(
+            jnp.asarray(g) if len(g) else None for g in bucket_value_gather
+        ),
         edge_child_index=jnp.asarray(np.append(edge_child, dim).astype(np.int32)),
         edge_parent_index=jnp.asarray(np.append(edge_parent, dim).astype(np.int32)),
         level_members=(parent_members, child_members),
@@ -247,8 +250,9 @@ def _flatten_edge_values(bucket_jacobian_rows, layout):
     per_bucket = [
         rows.ravel()[gather]
         for rows, gather in zip(bucket_jacobian_rows, layout.bucket_value_gather)
+        if gather is not None
     ]
-    sentinel = jnp.zeros((1,), per_bucket[0].dtype)
+    sentinel = jnp.zeros((1,), bucket_jacobian_rows[0].dtype)
     return jnp.concatenate(per_bucket + [sentinel])
 
 
@@ -741,8 +745,10 @@ class SparseTriangularMap(bijections.AbstractBijection):
         n_parents = parent_mask.sum(axis=1)
 
         # Padded slots hold `dim`, which reads a zero appended to the input.
-        # Sliced to each bucket's own width below.
-        max_parents = int(n_parents.max(initial=0))
+        # Sliced to each bucket's own width below. At least one slot, even
+        # for parentless variables: zero-size arrays break some jaxlib
+        # backends (macOS arm64 reports allocating 0 bytes as OOM).
+        max_parents = max(int(n_parents.max(initial=0)), 1)
         parent_indices = np.full((dim, max_parents), dim, dtype=np.int32)
         for k in range(dim):
             idx = np.flatnonzero(parent_mask[k])
@@ -826,7 +832,7 @@ class SparseTriangularMap(bijections.AbstractBijection):
         for b in range(n_buckets_eff):
             members_b = np.flatnonzero(bucket_of == b)
             bucket_size_b = len(members_b)
-            max_parents_b = int(n_parents[members_b].max(initial=0))
+            max_parents_b = max(int(n_parents[members_b].max(initial=0)), 1)
 
             net_keys = jax.random.split(keys[b], bucket_size_b)
             conditioners.append(
