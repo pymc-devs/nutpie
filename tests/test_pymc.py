@@ -1,6 +1,5 @@
 import time
 from importlib.util import find_spec
-from pathlib import Path
 
 import pytest
 
@@ -569,17 +568,29 @@ def test_missing(backend, gradient_backend):
 
 
 @pytest.mark.pymc
-@pytest.mark.array_compare(atol=1e-4, rtol=1e-4)
+@pytest.mark.array_compare(rtol=1e-3, filename="test_deterministic_sampling_pymc.txt")
 def test_deterministic_sampling_numba():
     with pm.Model() as model:
         pm.HalfNormal("a")
 
     compiled = nutpie.compile_pymc_model(model, backend="numba")
-    trace = nutpie.sample(compiled, chains=2, seed=123, draws=100, tune=100)
-    return trace.posterior.a.values.ravel()
+
+    def draws():
+        trace = nutpie.sample(compiled, chains=2, seed=123, draws=100, tune=100)
+        return trace.posterior.a.values
+
+    # Rewrites in other pymc/pytensor versions change the log density in the
+    # last digits, and the chains drift apart. On one setup the draws must be
+    # identical.
+    first = draws()
+    np.testing.assert_array_equal(draws(), first)
+
+    # Only the first draws are compared with the reference.
+    return first[:, :3].ravel()
 
 
 @pytest.mark.pymc
+@pytest.mark.array_compare(rtol=1e-3, filename="test_deterministic_sampling_pymc.txt")
 def test_deterministic_sampling_jax():
     with pm.Model() as model:
         pm.HalfNormal("a")
@@ -596,10 +607,8 @@ def test_deterministic_sampling_jax():
     first = draws()
     np.testing.assert_array_equal(draws(), first)
 
-    # The first draws still agree with the numba backend on every machine.
-    reference = Path(__file__).parent / "reference"
-    numba = np.loadtxt(reference / "test_deterministic_sampling_numba.txt")
-    np.testing.assert_allclose(first[:, :3], numba.reshape(2, -1)[:, :3], rtol=1e-3)
+    # Only the first draws are compared with the reference.
+    return first[:, :3].ravel()
 
 
 @pytest.mark.pymc
