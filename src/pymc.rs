@@ -2,9 +2,7 @@ use std::{collections::HashMap, ffi::c_void, sync::Arc};
 
 use anyhow::{Context, Result};
 use numpy::AsSliceError;
-use nuts_rs::{
-    CpuLogpFunc, CpuMath, HasDims, InitPositionError, LogpError, Model, Storable, Value,
-};
+use nuts_rs::{CpuLogpFunc, CpuMath, HasDims, InitPositionError, LogpError, Model, Value};
 use pyo3::{
     pyclass, pymethods,
     types::{PyAnyMethods, PyDict, PyDictMethods, PyNone},
@@ -15,7 +13,7 @@ use rand::Rng;
 use thiserror::Error;
 
 use crate::{
-    common::{call_init_point_func, PyValue, PyVariable},
+    common::{call_init_point_func, ExpandedVector, HasVariables, PyValue, PyVariable},
     wrapper::{no_adapter, FlowAdapter, PyTransformAdapt},
 };
 
@@ -98,47 +96,9 @@ impl HasDims for PyMcModelRef {
     }
 }
 
-pub struct ExpandedVector(Vec<Option<nuts_rs::Value>>);
-
-impl Storable<PyMcModelRef> for ExpandedVector {
-    fn names<'a>(parent: &'a PyMcModelRef) -> Vec<&'a str> {
-        parent
-            .model
-            .variables
-            .iter()
-            .map(|var| var.name.as_str())
-            .collect()
-    }
-
-    fn item_type(parent: &PyMcModelRef, item: &str) -> nuts_rs::ItemType {
-        parent
-            .model
-            .variables
-            .iter()
-            .find(|var| var.name == item)
-            .map(|var| var.item_type.as_inner().clone())
-            .expect("Item not found")
-    }
-
-    fn dims<'a>(parent: &'a PyMcModelRef, item: &str) -> Vec<&'a str> {
-        parent
-            .model
-            .variables
-            .iter()
-            .find(|var| var.name == item)
-            .map(|var| var.dims.as_slice().iter().map(|s| s.as_str()).collect())
-            .expect("Item not found")
-    }
-
-    fn get_all<'a>(
-        &'a mut self,
-        parent: &'a PyMcModelRef,
-    ) -> Vec<(&'a str, Option<nuts_rs::Value>)> {
-        self.0
-            .iter_mut()
-            .zip(parent.model.variables.iter())
-            .map(|(val, var)| (var.name.as_str(), val.take()))
-            .collect()
+impl HasVariables for PyMcModelRef {
+    fn variables(&self) -> &[PyVariable] {
+        &self.model.variables
     }
 }
 

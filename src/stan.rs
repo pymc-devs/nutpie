@@ -7,9 +7,7 @@ use anyhow::{anyhow, bail, Context, Result};
 use bridgestan::open_library;
 use itertools::Itertools;
 use numpy::{PyArray1, PyReadonlyArray1};
-use nuts_rs::{
-    CpuLogpFunc, CpuMath, HasDims, InitPositionError, LogpError, Model, Storable, Value,
-};
+use nuts_rs::{CpuLogpFunc, CpuMath, HasDims, InitPositionError, LogpError, Model, Value};
 use pyo3::types::{PyDict, PyNone};
 use pyo3::{exceptions::PyValueError, pyclass, pymethods, PyResult};
 use pyo3::{prelude::*, BoundObject};
@@ -21,7 +19,7 @@ use smallvec::{SmallVec, ToSmallVec};
 
 use thiserror::Error;
 
-use crate::common::{copy_init_point, ItemType, PyValue, PyVariable};
+use crate::common::{copy_init_point, ExpandedVector, HasVariables, ItemType, PyValue, PyVariable};
 use crate::hessian_sparsity::{hessian_sparsity, HessianVectorProduct, SparsityOptions};
 use crate::wrapper::{no_adapter, FlowAdapter, PyTransformAdapt};
 
@@ -593,44 +591,9 @@ impl LogpError for StanLogpError {
     }
 }
 
-pub struct ExpandedVector(Vec<Option<nuts_rs::Value>>);
-
-impl Storable<StanDensity> for ExpandedVector {
-    fn names<'a>(parent: &'a StanDensity) -> Vec<&'a str> {
-        parent
-            .model
-            .variables
-            .iter()
-            .map(|var| var.name.as_str())
-            .collect()
-    }
-
-    fn item_type(parent: &StanDensity, item: &str) -> nuts_rs::ItemType {
-        parent
-            .model
-            .variables
-            .iter()
-            .find(|var| var.name == item)
-            .map(|var| var.item_type.as_inner().clone())
-            .expect("Item not found")
-    }
-
-    fn dims<'a>(parent: &'a StanDensity, item: &str) -> Vec<&'a str> {
-        parent
-            .model
-            .variables
-            .iter()
-            .find(|var| var.name == item)
-            .map(|var| var.dims.as_slice().iter().map(|s| s.as_str()).collect())
-            .expect("Item not found")
-    }
-
-    fn get_all<'a>(&'a mut self, parent: &'a StanDensity) -> Vec<(&'a str, Option<Value>)> {
-        self.0
-            .iter_mut()
-            .zip(parent.model.variables.iter())
-            .map(|(val, var)| (var.name.as_str(), val.take()))
-            .collect()
+impl HasVariables for StanDensity {
+    fn variables(&self) -> &[PyVariable] {
+        &self.model.variables
     }
 }
 
