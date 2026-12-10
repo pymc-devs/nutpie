@@ -74,6 +74,16 @@ class CompiledModel:
         They are used when sampling with ``adaptation="flow"``, see
         `nutpie.flow_adapter.make_transform_adapter`. Invalid options
         and missing flow dependencies raise here.
+
+        ``verbose`` prints the details of the adaptation process
+            ``True`` or ``1`` prints one line per
+            window, including ``log F``, the log Fisher divergence of the
+            draws under the flow. ``val`` indicates that log F was computed on the
+            held-out draws. ``log F`` without ``val`` is on the draws that
+            were trained on. ``2`` also prints each Levenberg-Marquardt step. ``3``
+            applies to the JAX flow (``rust_flow=False``) and adds, below
+            each step, whether geodesic acceleration would have helped and
+            how the step splits over the conditioners. 
         """
         _make_transform_adapter(kwargs)
         return dataclasses.replace(self, _transform_adapt_args=kwargs)
