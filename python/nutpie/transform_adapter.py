@@ -1563,7 +1563,7 @@ class TransformAdapter:
             if np.isfinite(old_loss) and skip_training:
                 self._report(
                     n_draws,
-                    f"{log_f}  current {_format_log_f(old_loss)}  -> keep flow, "
+                    f"current {log_f} : {_format_log_f(old_loss)}  -> keep flow, "
                     f"already below {_format_log_f(_LOG_SKIP_TRAINING_VALUE)}",
                 )
                 return
