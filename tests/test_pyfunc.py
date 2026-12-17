@@ -4,6 +4,8 @@ These need only the base dependencies. PyMC, Stan and JAX are not available
 everywhere (e.g. on wasm), so this is what runs there.
 """
 
+from unittest.mock import Mock
+
 import numpy as np
 import pytest
 
@@ -56,6 +58,31 @@ def test_sample_pyfunc():
     assert np.abs(x.mean(("chain", "draw")).values).max() < 0.5
     assert np.abs(x.std(("chain", "draw")).values - 1).max() < 0.5
     assert int(trace.sample_stats["diverging"].sum()) == 0
+
+
+@pytest.mark.parametrize("poisoned", [True, False])
+def test_sample_preserves_wait_error(monkeypatch, poisoned):
+    model = _normal_model()
+    sampler = Mock()
+    monkeypatch.setattr(type(model), "_make_sampler", Mock(return_value=sampler))
+
+    # PyO3 panics inherit from BaseException, not Exception.
+    error = (
+        BaseException("worker panicked") if poisoned else RuntimeError("wait failed")
+    )
+    sampler.wait.side_effect = error
+    sampler.is_empty.side_effect = lambda ignore_error=False: poisoned and ignore_error
+    if poisoned:
+        sampler.abort.side_effect = BaseException("Poisoned sampler state mutex")
+
+    with pytest.raises(type(error)) as exc:
+        nutpie.sample(model, progress_bar=False)
+
+    assert exc.value is error
+    if poisoned:
+        sampler.abort.assert_not_called()
+    else:
+        sampler.abort.assert_called_once_with()
 
 
 def test_sample_is_deterministic():
