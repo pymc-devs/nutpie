@@ -1100,11 +1100,15 @@ class _BackgroundSampler:
         self._stop_event.set()
         self._sampler.abort()
 
-    def __del__(self):
-        if not hasattr(self, "_sampler"):
-            return
+    def _cancel_if_needed(self):
+        # A worker panic can poison the sampler mutex. Calling abort on it
+        # would raise a second panic and hide the original error.
         if not self._sampler.is_empty(ignore_error=True):
             self.cancel()
+
+    def __del__(self):
+        if hasattr(self, "_sampler"):
+            self._cancel_if_needed()
 
     def _repr_html_(self):
         return self._html
@@ -1528,8 +1532,8 @@ def sample(
         result = background_sampler.wait()
     except KeyboardInterrupt:
         result = background_sampler.abort()
-    except:
-        background_sampler.cancel()
+    except BaseException:
+        background_sampler._cancel_if_needed()
         raise
 
     return result
