@@ -1342,7 +1342,7 @@ def sample(
           can adapt to some posterior correlations. *Experimental.*
         - ``"flow"``: Normalizing-flow reparameterisation during
           tuning. *Experimental.*
-    mass_matrix_eigval_cutoff: float > 1, default=100
+    mass_matrix_eigval_cutoff: float > 1, default=2
         Ignore eigenvalues between cutoff and 1/cutoff in the
         low-rank modified mass matrix estimate. Higher values
         lead to worse correlation fitting, but increase
