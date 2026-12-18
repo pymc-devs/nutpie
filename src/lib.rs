@@ -4,6 +4,7 @@ mod progress;
 mod pyfunc;
 mod pyjson;
 mod pymc;
+mod pytensor_llvm;
 mod simd_math;
 #[cfg(feature = "stan")]
 mod stan;

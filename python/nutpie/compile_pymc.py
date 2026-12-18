@@ -34,6 +34,7 @@ except ImportError:
 if TYPE_CHECKING:
     import numba.core.ccallback
     import pymc as pm
+    from pytensor.compile.mode import Mode
     from pytensor.tensor import TensorVariable, Variable
 
 
@@ -443,6 +444,297 @@ def _compile_pymc_model_numba(
     )
 
 
+@dataclass(frozen=True, repr=False)
+class CompiledPyMCLLVMModel(CompiledModel):
+    """A PyMC model compiled by PyTensor's LLVM backend.
+
+    The sampler calls the compiled functions through pytensor_llvm's C API, without
+    Python. ``logp_program`` / ``expand_program`` are the compiled programs (steps,
+    profiles: ``program.set_profiling(True)`` before sampling, then
+    ``program.profile_report()``), ``logp_stats`` / ``expand_stats`` the statistics
+    of their compilation (``stats.ir()`` for the generated LLVM IR).
+    """
+
+    # Called as `fn(seed, chain_id)`
+    initial_point_func: Callable[[SeedType, int], np.ndarray]
+
+    # The value of the shared variables with a specific key
+    shared_data: dict[str, NDArray]
+    # Map the shared variables to keys
+    shared_var_keys: dict[Any, str]
+
+    shape_info: Any
+    # The compiled pytensor functions
+    logp_func: Any
+    expand_func: Any
+    # Item type of each expanded variable in the trace
+    _expand_types: list[str]
+    # May a call run parallel loops on pytensor_llvm's thread pool?
+    _parallel: bool
+    _n_dim: int
+    _shapes: dict[str, tuple[int, ...]]
+    _coords: dict[str, Any] | None
+    _transform_adapt_args: dict | None = None
+    # User init function `fn(model, rng, chain_id)`, see `with_init_point_fn`
+    _init_point_fn: Callable | None = None
+
+    @property
+    def n_dim(self):
+        return self._n_dim
+
+    @property
+    def shapes(self):
+        return self._shapes
+
+    @property
+    def coords(self):
+        return self._coords
+
+    @property
+    def logp_program(self):
+        """The compiled program of the logp function (`pytensor.link.llvm.Program`)."""
+        return self.logp_func.maker.linker.program
+
+    @property
+    def expand_program(self):
+        """The compiled program of the expand function."""
+        return self.expand_func.maker.linker.program
+
+    @property
+    def logp_stats(self):
+        """Compile statistics of the logp function (`pytensor.link.llvm.Stats`)."""
+        return self.logp_func.maker.linker.stats
+
+    @property
+    def expand_stats(self):
+        """Compile statistics of the expand function."""
+        return self.expand_func.maker.linker.stats
+
+    def with_data(self, **updates):
+        shared_data = self.shared_data.copy()
+        for name, new_val in updates.items():
+            keys = [
+                key for var, key in self.shared_var_keys.items() if var.name == name
+            ]
+            if not keys:
+                raise KeyError(f"Unknown shared variable: {name}")
+            if len(keys) > 1:
+                raise ValueError(f"Name of shared variable {name} is not unique")
+            (key,) = keys
+            old_val = shared_data[key]
+            new_val = np.array(new_val, dtype=old_val.dtype, order="C", copy=True)
+            new_val.flags.writeable = False
+            if old_val.ndim != new_val.ndim:
+                raise ValueError(
+                    f"Shared variable {name} must have rank {old_val.ndim}"
+                )
+            shared_data[key] = new_val
+        return dataclasses.replace(
+            self,
+            shared_data=shared_data,
+            _hessian_sparsity=None,
+            _factorization=None,
+        )
+
+    def with_init_point_fn(self, init_point_fn):
+        """Use a custom function to generate the initial point of each chain.
+
+        See `CompiledPyMCModel.with_init_point_fn`.
+        """
+        return dataclasses.replace(self, _init_point_fn=init_point_fn)
+
+    def _make_init_point_func(self):
+        if self._init_point_fn is None:
+            return self.initial_point_func
+
+        names, shapes = _unconstrained_layout(self.shape_info, self.n_dim)
+
+        def convert_dict(values, seed, chain_id):
+            base = self.initial_point_func(seed, chain_id)
+            return _flatten_point(values, names, shapes, base)
+
+        return _wrap_init_point_fn(self._init_point_fn, self, convert_dict)
+
+    def _make_sampler(
+        self,
+        settings,
+        cores,
+        progress_type,
+        extra_callback,
+        extra_callback_rate,
+        store,
+        stop_event=None,
+    ):
+        model = self._make_model(self._adapter_kwargs(settings, stop_event))
+        return _lib.PySampler.from_pymc_llvm(
+            settings,
+            cores,
+            model,
+            progress_type,
+            extra_callback,
+            extra_callback_rate,
+            store,
+        )
+
+    def _c_function(self, fn):
+        """A new reference to the C function of `fn`, its API table, and per input
+        None for the point or the key of the shared variable it is."""
+        program = fn.maker.linker.program
+        inputs = [
+            self.shared_var_keys[fn.maker.inputs[pos].variable]
+            if fn.maker.inputs[pos].implicit
+            else None
+            for pos in program.input_positions
+        ]
+        return (program.c_function(), program.c_api_table()), inputs
+
+    def _make_model(self, adapter_kwargs=None):
+        var_names = self.shape_info[0]
+        coords = self._coords.copy() if self._coords is not None else {}
+        dim_sizes = {name: len(vals) for name, vals in coords.items()}
+        dims = self.dims.copy() if self.dims is not None else {}
+        variables = _lib.PyVariable.new_variables(
+            var_names, self._expand_types, self.shape_info[2], dim_sizes, dims
+        )
+
+        outer_kwargs = {
+            **(self._transform_adapt_args or {}),
+            **(adapter_kwargs or {}),
+        }
+
+        def make_adapter(*args, **kwargs):
+            from nutpie.flow_adapter import make_transform_adapter
+
+            return make_transform_adapter(**outer_kwargs)(*args, **kwargs)
+
+        logp, logp_inputs = self._c_function(self.logp_func)
+        expand, expand_inputs = self._c_function(self.expand_func)
+        return _lib.PyMcLlvmModel(
+            logp,
+            logp_inputs,
+            expand,
+            expand_inputs,
+            self.shared_data,
+            variables,
+            self.n_dim,
+            dim_sizes,
+            coords,
+            self._make_init_point_func(),
+            parallel=self._parallel,
+            transform_adapter=make_adapter,
+            unconstrained_names=self._unconstrained_names,
+        )
+
+    def _detect_hessian_sparsity(self, **kwargs):
+        raise NotImplementedError(
+            "Detecting the Hessian sparsity is not available for the llvm "
+            "backend yet. Use `backend='jax', gradient_backend='jax'`, or pass "
+            "the pattern with `with_hessian_sparsity(array)`."
+        )
+
+    def _unconstrained_variables(self):
+        return variables_from_layout(
+            *_unconstrained_layout(self.shape_info, self.n_dim)
+        )
+
+    def _repr_header(self):
+        return f"CompiledPyMCModel (llvm, n_dim={self.n_dim})"
+
+    def _repr_items(self):
+        items = []
+        if self.shared_var_keys:
+            names = ", ".join(var.name for var in self.shared_var_keys)
+            items.append(("data", names))
+        if self._coords:
+            coords = ", ".join(f"{k} ({len(v)})" for k, v in self._coords.items())
+            items.append(("coords", coords))
+        compile_s = self.logp_stats.total_s + self.expand_stats.total_s
+        items.append(("compile time", f"{compile_s:.2f} s"))
+        return items + super()._repr_items()
+
+
+def _trace_item_type(dtype) -> str:
+    """How values of a PyTensor dtype are stored in the trace (see the Rust side's
+    `DType::item_type`)."""
+    dtype = np.dtype(dtype)
+    if dtype in (np.float64, np.float32, np.uint64):
+        return dtype.name
+    if dtype == np.bool_:
+        return "bool"
+    if dtype.kind in "iu":
+        return "int64"
+    raise ValueError(f"Unsupported dtype of a traced variable: {dtype}")
+
+
+def _compile_pymc_model_llvm(
+    model: "pm.Model",
+    pymc_initial_point_fn: Callable[[SeedType], dict[str, np.ndarray]],
+    var_names: Iterable[str] | None = None,
+    **kwargs,
+) -> CompiledPyMCLLVMModel:
+    from pytensor.compile.mode import get_mode
+
+    # Options of the LLVM linker (`pytensor.link.llvm.LLVMLinker`): the point and the
+    # shared values we pass are C-contiguous. Parallel loops are off by default: the
+    # chains already use the cores.
+    link_kwargs = {"input_layout": "c", "parallel": False, **kwargs}
+    mode = get_mode("LLVM").clone(link_kwargs=link_kwargs)
+
+    (
+        n_dim,
+        _,
+        logp_fn_pt,
+        expand_fn_pt,
+        initial_point_fn,
+        shape_info,
+        reparameterized_names,
+    ) = _make_functions(
+        model,
+        mode=mode,
+        compute_grad=True,
+        join_expanded=False,
+        pymc_initial_point_fn=pymc_initial_point_fn,
+        var_names=var_names,
+    )
+
+    shared_data = {}
+    shared_var_keys = {}
+    for val in [*logp_fn_pt.get_shared(), *expand_fn_pt.get_shared()]:
+        if val in shared_var_keys:
+            continue
+        key = str(len(shared_data))
+        shared_data[key] = np.array(val.get_value(), order="C", copy=True)
+        shared_data[key].flags.writeable = False
+        shared_var_keys[val] = key
+
+    expand_fgraph = expand_fn_pt.maker.fgraph
+    expand_types = [
+        _trace_item_type(expand_fgraph.outputs[pos].type.dtype)
+        for pos in expand_fn_pt.maker.linker.program.output_positions
+    ]
+
+    dims, coords, unconstrained_names = _prepare_dims_and_coords(
+        model, shape_info, reparameterized_names
+    )
+
+    return CompiledPyMCLLVMModel(
+        _n_dim=n_dim,
+        dims=dims,
+        _coords=coords,
+        _shapes={name: tuple(shape) for name, _, shape in zip(*shape_info)},
+        initial_point_func=initial_point_fn,
+        shared_data=shared_data,
+        shared_var_keys=shared_var_keys,
+        shape_info=shape_info,
+        logp_func=logp_fn_pt,
+        expand_func=expand_fn_pt,
+        _expand_types=expand_types,
+        _parallel=link_kwargs["parallel"],
+        reparameterized_names=reparameterized_names,
+        _unconstrained_names=unconstrained_names,
+    )
+
+
 def _prepare_dims_and_coords(model, shape_info, reparameterized_names):
     coords = {}
     for name, vals in model.coords.items():
@@ -600,7 +892,7 @@ def _compile_pymc_model_jax(
 def compile_pymc_model(
     model: "pm.Model",
     *,
-    backend: Literal["numba", "jax"] = "numba",
+    backend: Literal["numba", "llvm", "jax"] = "numba",
     gradient_backend: Literal["pytensor", "jax"] = "pytensor",
     initial_points: dict[Union["Variable", str], np.ndarray | float | int]
     | None = None,
@@ -618,8 +910,9 @@ def compile_pymc_model(
     ----------
     model : pymc.Model
         The model to compile.
-    backend : ["jax", "numba"]
-        The pytensor backend that is used to compile the logp function.
+    backend : ["jax", "numba", "llvm"]
+        The pytensor backend that is used to compile the logp function. "llvm"
+        (PyTensor's experimental LLVM backend) needs pytensor_llvm.
     gradient_backend: ["pytensor", "jax"]
         Which library is used to compute the gradients. This can only be changed
         to "jax" if the jax backend is used.
@@ -639,7 +932,9 @@ def compile_pymc_model(
         Freeze all dimensions and shared variables to treat them as compile time
         constants.
     **kwargs
-        Additional Numba callback compilation options. With recent PyTensor
+        With the llvm backend: options of the LLVM linker (``parallel``,
+        ``opt_level``, ``fastmath``, ...; see ``pytensor.link.llvm.LLVMLinker``).
+        Otherwise additional Numba callback compilation options. With recent PyTensor
         versions, callback caching follows ``pytensor.config.numba__cache``
         by default; pass ``cache=False`` to disable it. Shared data remains
         runtime input and can be updated with ``with_data``.
@@ -698,6 +993,15 @@ def compile_pymc_model(
             var_names=var_names,
             **kwargs,
         )
+    elif backend.lower() == "llvm":
+        if gradient_backend == "jax":
+            raise ValueError("Gradient backend cannot be jax when using llvm backend")
+        return _compile_pymc_model_llvm(
+            model=model,
+            pymc_initial_point_fn=initial_point_fn,
+            var_names=var_names,
+            **kwargs,
+        )
     elif backend.lower() == "jax":
         return _compile_pymc_model_jax(
             model=model,
@@ -707,7 +1011,7 @@ def compile_pymc_model(
             **kwargs,
         )
     else:
-        raise ValueError(f"Backend must be one of numba and jax. Got {backend}")
+        raise ValueError(f"Backend must be one of numba, llvm and jax. Got {backend}")
 
 
 def _wrap_with_lock(func: Callable) -> Callable:
@@ -750,7 +1054,7 @@ def _compute_shapes(model) -> dict[str, tuple[int, ...]]:
 def _make_functions(
     model: "pm.Model",
     *,
-    mode: Literal["JAX", "NUMBA"],
+    mode: Union[Literal["JAX", "NUMBA"], "Mode"],
     compute_grad: bool,
     join_expanded: bool,
     pymc_initial_point_fn: Callable[[SeedType], dict[str, np.ndarray]],
@@ -771,8 +1075,8 @@ def _make_functions(
     ----------
     model: pymc.Model
         The model to compile
-    mode: str
-        Pytensor compile mode. One of "NUMBA" or "JAX"
+    mode: str or Mode
+        Pytensor compile mode: "NUMBA", "JAX", or a ``Mode`` (the LLVM backend)
     compute_grad: bool
         Whether to compute gradients using pytensor. Must be True if mode is
         "NUMBA", otherwise False implies Jax will be used to compute gradients
@@ -882,6 +1186,8 @@ def _make_functions(
 
     if compute_grad:
         (logp, grad) = clone_replace([logp, grad], replacements)
+        # The sampler works in float64, whatever floatX is
+        logp, grad = logp.astype("float64"), grad.astype("float64")
         with model:
             logp_fn_pt = compile_pymc((joined,), (logp, grad), mode=mode)
     else:
@@ -933,7 +1239,16 @@ def _make_functions(
             )
         ]
     else:
-        allvars = [*identity_free, *remaining_rvs]
+        allvars = [
+            *[
+                value.reshape(shape)
+                for value, shape in zip(identity_free, joined_shapes, strict=True)
+            ],
+            *[
+                pt.as_tensor(var, allow_xtensor_conversion=True)
+                for var in remaining_rvs
+            ],
+        ]
     with model:
         expand_fn_pt = compile_pymc(
             (joined,),

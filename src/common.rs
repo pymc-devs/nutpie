@@ -2,7 +2,7 @@ use std::collections::HashMap;
 
 use anyhow::{bail, Context, Result};
 use numpy::{PyArray1, PyReadonlyArray1};
-use nuts_rs::Value;
+use nuts_rs::{HasDims, Storable, Value};
 use pyo3::{
     exceptions::PyRuntimeError,
     pyclass, pymethods,
@@ -500,4 +500,48 @@ pub fn copy_init_point(init_point: &Bound<PyAny>, position: &mut [f64]) -> Resul
 
     position.copy_from_slice(init_point);
     Ok(())
+}
+
+/// A model whose expanded draws are its `variables`, in order.
+pub trait HasVariables {
+    fn variables(&self) -> &[PyVariable];
+}
+
+/// One expanded draw: a value per variable of the model (`HasVariables`), in order.
+pub struct ExpandedVector(pub Vec<Option<Value>>);
+
+impl<P: HasDims + HasVariables> Storable<P> for ExpandedVector {
+    fn names(parent: &P) -> Vec<&str> {
+        parent
+            .variables()
+            .iter()
+            .map(|var| var.name.as_str())
+            .collect()
+    }
+
+    fn item_type(parent: &P, item: &str) -> nuts_rs::ItemType {
+        parent
+            .variables()
+            .iter()
+            .find(|var| var.name == item)
+            .map(|var| *var.item_type.as_inner())
+            .expect("Item not found")
+    }
+
+    fn dims<'a>(parent: &'a P, item: &str) -> Vec<&'a str> {
+        parent
+            .variables()
+            .iter()
+            .find(|var| var.name == item)
+            .map(|var| var.dims.as_slice().iter().map(|s| s.as_str()).collect())
+            .expect("Item not found")
+    }
+
+    fn get_all<'a>(&'a mut self, parent: &'a P) -> Vec<(&'a str, Option<Value>)> {
+        self.0
+            .iter_mut()
+            .zip(parent.variables().iter())
+            .map(|(val, var)| (var.name.as_str(), val.take()))
+            .collect()
+    }
 }

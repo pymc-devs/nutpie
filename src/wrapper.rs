@@ -10,6 +10,7 @@ use crate::{
     progress::{IndicatifHandler, ProgressHandler, RawCallbackHandler},
     pyfunc::PyModel,
     pymc::{ExpandFunc, LogpFunc, PyMcModel},
+    pytensor_llvm::PyMcLlvmModel,
     triangular::flow::PyTriangularFlow,
     triangular::sampler::FlowTransform,
 };
@@ -1306,6 +1307,27 @@ impl PySampler {
         )
     }
 
+    #[staticmethod]
+    fn from_pymc_llvm(
+        settings: PySamplerSettings,
+        cores: usize,
+        model: PyMcLlvmModel,
+        progress_type: ProgressType,
+        extra_callback: Option<Py<PyAny>>,
+        extra_callback_rate: u64,
+        store: &mut PyStorage,
+    ) -> PyResult<PySampler> {
+        PySampler::new(
+            settings,
+            cores,
+            model,
+            progress_type,
+            extra_callback,
+            extra_callback_rate,
+            store,
+        )
+    }
+
     #[cfg(feature = "stan")]
     #[staticmethod]
     fn from_stan(
@@ -1998,6 +2020,7 @@ pub fn _lib(m: &Bound<'_, PyModule>) -> PyResult<()> {
     }
     m.add_class::<PySampler>()?;
     m.add_class::<PyMcModel>()?;
+    m.add_class::<PyMcLlvmModel>()?;
     m.add_class::<LogpFunc>()?;
     m.add_class::<ExpandFunc>()?;
     #[cfg(feature = "stan")]

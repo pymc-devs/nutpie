@@ -11,14 +11,25 @@ import numpy as np
 import pandas as pd
 import pymc as pm
 import pytensor
+import pytensor.tensor as pt
 import pytest
+from pytensor.raise_op import CheckAndRaise
 
 import nutpie
 import nutpie.compile_pymc
 
+needs_llvm = pytest.mark.skipif(
+    find_spec("pytensor_llvm") is None, reason="pytensor_llvm is not installed"
+)
+
 parameterize_backends = pytest.mark.parametrize(
     "backend, gradient_backend",
-    [("numba", None), ("jax", "pytensor"), ("jax", "jax")],
+    [
+        ("numba", None),
+        pytest.param("llvm", None, marks=needs_llvm),
+        ("jax", "pytensor"),
+        ("jax", "jax"),
+    ],
 )
 
 
@@ -905,3 +916,67 @@ def test_reserved_unconstrained_parameter():
         pm.Normal("a", dims="unconstrained_parameter")
     with pytest.raises(ValueError, match="unconstrained_parameter"):
         nutpie.compile_pymc_model(model)
+
+
+@pytest.mark.pymc
+@needs_llvm
+def test_llvm_backend():
+    with pm.Model(coords={"obs": range(5)}) as model:
+        x = pm.Data("x", np.linspace(-1, 1, 5), dims="obs")
+        mu = pm.Normal("mu")
+        sigma = pm.HalfNormal("sigma")
+        b = pm.Normal("b", shape=(2, 3))
+        pm.Normal("y", mu + x, sigma, observed=np.zeros(5), dims="obs")
+        pm.Deterministic("b2", 2 * b)
+        pm.Deterministic("k", pt.argmax(b.ravel()))
+        pm.Deterministic("pos", mu > 0)
+
+    compiled = nutpie.compile_pymc_model(model, backend="llvm")
+    assert repr(compiled).startswith("CompiledPyMCModel (llvm, n_dim=8)")
+    # the compiled programs and their statistics
+    assert compiled.logp_stats.total_s > 0
+    assert compiled.expand_stats.total_s > 0
+    assert compiled.logp_program.n_steps > 0
+    assert "define" in compiled.logp_stats.ir()
+
+    kwargs = {"chains": 2, "tune": 100, "draws": 50, "seed": 42, "progress_bar": False}
+    trace = nutpie.sample(compiled, **kwargs)
+    post = trace.posterior
+    assert post.b.shape == (2, 50, 2, 3)
+    np.testing.assert_allclose(post.b2, 2 * post.b)
+    # integer and boolean values keep their type
+    assert post.k.dtype == np.int64
+    np.testing.assert_array_equal(post.k, post.b.values.reshape(2, 50, 6).argmax(-1))
+    assert post.pos.dtype == bool
+    np.testing.assert_array_equal(post.pos, post.mu > 0)
+
+    # the same density as numba
+    numba_compiled = nutpie.compile_pymc_model(model, backend="numba")
+    point = np.linspace(-0.5, 0.5, compiled.n_dim)
+    for got, expected in zip(
+        compiled.logp_func(point), numba_compiled.logp_func(point), strict=True
+    ):
+        np.testing.assert_allclose(got, expected, rtol=1e-10)
+
+    # reproducible
+    again = nutpie.sample(compiled, **kwargs)
+    np.testing.assert_array_equal(post.mu, again.posterior.mu)
+
+    # new data without recompiling
+    shifted = nutpie.sample(compiled.with_data(x=np.full(5, 10.0)), **kwargs)
+    assert post.mu.mean() > -1 and shifted.posterior.mu.mean() < -2
+
+
+@pytest.mark.pymc
+@needs_llvm
+def test_llvm_failed_logp_is_divergence():
+    with pm.Model() as model:
+        a = pm.Normal("a")
+        # fails for a > 3: a recoverable error of the computation
+        pm.Potential("p", CheckAndRaise(ValueError, "a too large")(0.0, a < 3))
+
+    compiled = nutpie.compile_pymc_model(model, backend="llvm")
+    trace = nutpie.sample(
+        compiled, chains=1, tune=100, draws=200, seed=1, progress_bar=False
+    )
+    assert (trace.posterior.a < 3).all()
