@@ -105,3 +105,44 @@ def test_sparse_triangular_empty_blanket_is_elementwise():
     jac = np.asarray(jax.jacfwd(lambda x: bij.transform_and_log_det(x)[0])(x))
 
     np.testing.assert_array_equal(jac[~np.eye(dim, dtype=bool)], 0.0)
+
+
+@pytest.mark.flow
+def test_training_window_batches():
+    """Keep paired rows aligned, including rows dropped from a partial batch."""
+    from flowjax.train.train_utils import get_batches, train_val_split
+
+    from nutpie.transform_adapter import _shuffle_and_batch, _train_val_split
+
+    key = jax.random.key(42)
+    rows = jax.numpy.arange(17)
+    data = (rows[:, None], -rows, rows * 2)
+    expected = train_val_split(key, data, val_prop=0.25)
+    actual = _train_val_split(key, data, val_prop=0.25)
+    # Training has a partial final batch and validation has fewer than 5 rows.
+    for original, split in zip(expected, actual, strict=True):
+        for epoch_key in jax.random.split(key, 3):
+            original = [jax.random.permutation(epoch_key, a) for a in original]
+            split, batches = _shuffle_and_batch(epoch_key, split, 5)
+            for a, b in zip(original, split, strict=True):
+                np.testing.assert_array_equal(a, b)
+            for a, b in zip(get_batches(original, 5), batches, strict=True):
+                np.testing.assert_array_equal(a, b)
+
+
+@pytest.mark.flow
+def test_stop_before_first_training_batch():
+    from nutpie.transform_adapter import fit_to_data
+
+    # Four draws round to zero validation rows. Cancelling before the first
+    # update should still return without trying to batch that empty split.
+    initial = jax.numpy.array(1.0)
+    fit, losses, _ = fit_to_data(
+        jax.random.key(2),
+        initial,
+        jax.numpy.arange(4.0),
+        show_progress=False,
+        should_stop=lambda: True,
+    )
+    assert fit == initial
+    assert losses == {"train": [], "val": []}
