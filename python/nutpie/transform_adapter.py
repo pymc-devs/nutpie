@@ -64,6 +64,19 @@ def _diag_flow_from_gradients(positions, gradients):
 CHECKPOINT_RESIDUAL = False
 
 
+# The window length changes during adaptation. Compile each stage as a unit
+# instead of compiling separate permutations and slices for every new shape.
+_train_val_split = jax.jit(train_val_split, static_argnames=("val_prop",))
+
+
+@eqx.filter_jit
+def _shuffle_and_batch(key, data, batch_size):
+    # Carry the complete permutation into the next epoch, including any
+    # incomplete batch that get_batches drops from this one.
+    shuffled = [jr.permutation(key, a) for a in data]
+    return shuffled, get_batches(shuffled, batch_size)
+
+
 def fit_to_data(
     key: PRNGKeyArray,
     dist: PyTree,
@@ -413,7 +426,7 @@ def fit_to_data(
 
     # train val split
     key, subkey = jr.split(key)
-    train_data, val_data = train_val_split(subkey, data, val_prop=val_prop)
+    train_data, val_data = _train_val_split(subkey, data, val_prop=val_prop)
     losses = {"train": [], "val": []}
 
     loop = tqdm.tqdm(range(max_epochs), disable=not show_progress)
@@ -421,11 +434,9 @@ def fit_to_data(
     for i in loop:
         # Shuffle data
         key, *subkeys = jr.split(key, 3)
-        train_data = [jr.permutation(subkeys[0], a) for a in train_data]
-        val_data = [jr.permutation(subkeys[1], a) for a in val_data]
+        train_data, batches = _shuffle_and_batch(subkeys[0], train_data, batch_size)
 
         key, subkey = jr.split(key)
-        batches = get_batches(train_data, batch_size)
         batch_losses = []
 
         if True:
@@ -460,8 +471,9 @@ def fit_to_data(
         losses["train"].append((sum(batch_losses) / len(batch_losses)).item())
 
         # Val epoch
+        val_data, val_batches = _shuffle_and_batch(subkeys[1], val_data, batch_size)
         batch_losses = []
-        for batch in zip(*get_batches(val_data, batch_size), strict=True):
+        for batch in zip(*val_batches, strict=True):
             key, subkey = jr.split(key)
             loss_i = loss_fn(params, static, *batch, key=subkey)
             batch_losses.append(loss_i)
